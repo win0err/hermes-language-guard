@@ -62,6 +62,7 @@ class FakeCtx:
         self.hooks = []  # (name, callback, kwargs)
         self.commands = {}  # name -> handler
         self.aux_tasks = []  # (key, kwargs)
+        self.unload_callbacks = []  # callbacks registered via on_unload
         self.state = FakeState()
         self.llm = FakeLlm()
 
@@ -76,6 +77,9 @@ class FakeCtx:
 
     def register_auxiliary_task(self, key, **kwargs):
         self.aux_tasks.append((key, kwargs))
+
+    def on_unload(self, callback):
+        self.unload_callbacks.append(callback)
 
     def redact_text(self, text, force=False):
         return text
@@ -212,7 +216,7 @@ def test_llm_call_shape(ctx):
     assert call["task"] == "language_guard_repair"
     assert call["purpose"] == "language-guard.repair"
     assert call["json_schema"] == language_guard._repair.REPLACEMENTS_SCHEMA
-    assert call["timeout"] == 20.0
+    assert 0 < call["timeout"] <= 20.0
     assert call["max_tokens"] == language_guard._repair.MAX_OUTPUT_TOKENS
     assert call["temperature"] == language_guard._repair.TEMPERATURE
     payload = json.loads(call["input"][0]["text"])
@@ -387,3 +391,82 @@ def test_config_schema_keys_are_plugin_readable():
 def test_plugin_files_present():
     for name in ("plugin.yaml", "__init__.py", "detector.py", "repair.py"):
         assert (PLUGIN_DIR / name).is_file(), name
+
+
+# --- redaction fail-closed --------------------------------------------------------
+
+
+def test_missing_redactor_disables_repair():
+    class NoRedactCtx(FakeCtx):
+        redact_text = None  # type: ignore[assignment]
+
+    fake = NoRedactCtx()
+    register(fake)
+    fake.llm.replies.append(
+        FakeResult(parsed={"replacements": [{"id": 1, "replacement": "нормальный"}]})
+    )
+    assert fake.call_hook("Это нормаль正常ный ответ") is None
+    assert fake.llm.calls == []  # nothing sent without redaction
+    report = fake.commands["langguard"]("")
+    assert "redaction unavailable" in report
+
+
+def test_failing_redactor_fails_closed():
+    class BrokenRedactCtx(FakeCtx):
+        def redact_text(self, text, force=False):
+            raise RuntimeError("redaction engine broken")
+
+    fake = BrokenRedactCtx()
+    register(fake)
+    fake.llm.replies.append(
+        FakeResult(parsed={"replacements": [{"id": 1, "replacement": "нормальный"}]})
+    )
+    assert fake.call_hook("Это нормаль正常ный ответ") is None
+    assert fake.llm.calls == []
+    assert "redaction_unavailable" in fake.commands["langguard"]("")
+
+
+# --- metrics persistence across restart -------------------------------------------
+
+
+def test_clean_reply_counters_survive_restart_via_unload_flush():
+    fake = FakeCtx()
+    register(fake)
+    for _ in range(7):
+        assert fake.call_hook("чистый ответ") is None
+    assert "metrics" not in fake.state.store  # no disk write per clean reply
+
+    for callback in fake.unload_callbacks:  # gateway shutdown
+        callback()
+    assert fake.state.store["metrics"]["checked"] == 7
+
+    reborn = FakeCtx()
+    reborn.state.store = fake.state.store
+    register(reborn)
+    assert "checked replies:        7" in reborn.commands["langguard"]("")
+
+
+def test_metrics_error_category_not_raw_text():
+    fake = FakeCtx()
+    register(fake)
+    fake.llm.replies.append(TimeoutError("boom with possibly sensitive text"))
+    assert fake.call_hook("Это нормаль正常ный ответ") is None
+    snapshot = fake.state.store["metrics"]
+    assert snapshot["last_error"] == "timeout"
+    assert "boom" not in fake.commands["langguard"]("")
+
+
+def test_anomaly_counters_split():
+    fake = FakeCtx()
+    register(fake)
+    fake.llm.replies.append(
+        FakeResult(parsed={"replacements": [{"id": 1, "replacement": "configuration"}]})
+    )
+    # One protected anomaly (inline code) + one repairable one.
+    text = "Код `нормаль正常ный` и слово configura配置tion тут."
+    assert fake.call_hook(text) is not None
+    snapshot = fake.state.store["metrics"]
+    assert snapshot["anomalies_detected"] == 2
+    assert snapshot["anomalies_protected"] == 1
+    assert snapshot["anomalies_left"] == 0
+    assert snapshot["replacements_applied"] == 1

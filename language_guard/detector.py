@@ -116,6 +116,21 @@ def dominant_reply_language(text: str) -> str:
     return "English"
 
 
+def letter_scripts(word: str) -> frozenset[str]:
+    """Scripts of the Latin/Cyrillic letters present in ``word`` (Han ignored).
+
+    This is the local, per-word source of truth for what a replacement may
+    look like: the intact letters of a corrupted word define its scripts,
+    not any reply-level language guess.
+    """
+    scripts = set()
+    if _LATIN_LETTER.search(word):
+        scripts.add("Latin")
+    if _CYRILLIC_LETTER.search(word):
+        scripts.add("Cyrillic")
+    return frozenset(scripts)
+
+
 # --- internals ---------------------------------------------------------------
 
 

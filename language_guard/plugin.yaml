@@ -1,5 +1,5 @@
 name: language-guard
-version: 1.0.0
+version: 1.1.0
 description: >-
   Detect and repair accidental Han-script corruption inside Russian/English
   words in final LLM replies (нормаль正常ный / configura配置tion) with one
@@ -26,7 +26,7 @@ config_schema:
     type: float
     default: 20.0
     label: "Repair timeout (s)"
-    description: "Upper bound for the auxiliary repair call; on timeout the original reply is kept."
+    description: "Total budget for all repair attempts; on timeout the original reply is kept."
   repair_max_attempts:
     type: int
     default: 1

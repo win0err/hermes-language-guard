@@ -1,14 +1,18 @@
 """Repair engine tests with a mock LLM: validation, application, retries,
-failures."""
+timeouts, redaction, failures."""
 
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
 from language_guard.detector import find_mixed_words
 from language_guard.repair import (
+    CATEGORY_POST_CHECK,
+    CATEGORY_REDACTION,
+    CATEGORY_TIMEOUT,
     STATUS_FAILED,
     STATUS_FULL,
     STATUS_PARTIAL,
@@ -26,9 +30,11 @@ class FakeModel:
         self.replies = list(replies)
         self.error = error
         self.payloads = []
+        self.timeouts = []
 
-    def __call__(self, payload: str):
+    def __call__(self, payload: str, timeout: float | None = None):
         self.payloads.append(payload)
+        self.timeouts.append(timeout)
         if self.error:
             raise self.error
         if not self.replies:
@@ -61,7 +67,7 @@ def test_multiple_replacements_single_call():
             ]
         }
     )
-    outcome = fix("Это нормаль正常ный ответ, нужно пере配置строить контейнер", model)
+    outcome = fix("Это нормаль正确ный ответ, нужно пере配置строить контейнер", model)
     assert outcome.status == STATUS_FULL
     assert outcome.text == "Это нормальный ответ, нужно перестроить контейнер"
     assert outcome.llm_calls == 1
@@ -96,6 +102,28 @@ def test_informal_tone_fragment_replacement():
     assert outcome.text == "блин, ну наконец-то :)"
 
 
+def test_mixed_ru_en_reply_each_word_in_own_script():
+    model = FakeModel(
+        {
+            "replacements": [
+                {"id": 1, "replacement": "configuration"},
+                {"id": 2, "replacement": "перестроить"},
+            ]
+        }
+    )
+    text = "Use the configura配置tion file, затем пере配置строить контейнер."
+    outcome = fix(text, model)
+    assert outcome.status == STATUS_FULL
+    assert outcome.text == "Use the configuration file, затем перестроить контейнер."
+
+
+def test_replacement_matching_both_scripts_of_fragment():
+    # The fragment has both Cyrillic and Latin letters: either script is fine.
+    model = FakeModel({"replacements": [{"id": 1, "replacement": "configuration"}]})
+    outcome = fix("абв配置abc есть", model)
+    assert outcome.status == STATUS_FULL
+
+
 # --- no LLM work when nothing to do ----------------------------------------
 
 
@@ -122,14 +150,15 @@ def test_invalid_json():
     model = FakeModel("совсем не JSON")
     outcome = fix("Это нормаль正常ный ответ", model)
     assert outcome.status == STATUS_FAILED
+    assert outcome.error_category == "invalid_reply"
     assert outcome.text == "Это нормаль正常ный ответ"
-    assert "JSON" in outcome.error
 
 
 def test_reply_without_replacements_array():
     model = FakeModel({"answer": 42})
     outcome = fix("Это нормаль正常ный ответ", model)
     assert outcome.status == STATUS_FAILED
+    assert outcome.error_category == "invalid_reply"
 
 
 def test_unknown_id_rejected():
@@ -161,18 +190,46 @@ def test_duplicate_id_rejected_once():
     assert any("duplicate" in r.reason for r in outcome.rejected)
 
 
+def test_english_word_for_russian_fragment_rejected():
+    model = FakeModel({"replacements": [{"id": 1, "replacement": "configuration"}]})
+    outcome = fix("Это нормаль正常ный ответ", model)
+    assert outcome.status == STATUS_FAILED
+    assert outcome.text == "Это нормаль正常ный ответ"
+    assert any("Latin" in r.reason for r in outcome.rejected)
+
+
+def test_russian_word_for_latin_fragment_rejected():
+    model = FakeModel({"replacements": [{"id": 1, "replacement": "перестроить"}]})
+    outcome = fix("Use the configura配置tion file", model)
+    assert outcome.status == STATUS_FAILED
+    assert any("Cyrillic" in r.reason for r in outcome.rejected)
+
+
+def test_greek_word_for_russian_fragment_rejected():
+    model = FakeModel({"replacements": [{"id": 1, "replacement": "λέξη"}]})
+    outcome = fix("Это нормаль正常ный ответ", model)
+    assert outcome.status == STATUS_FAILED
+    assert any("GREEK" in r.reason for r in outcome.rejected)
+
+
 @pytest.mark.parametrize(
     "replacement,reason_part",
     [
         ("", "empty"),
         ("   ", "empty"),
-        ("два слова", "whitespace"),
-        ("word\nword", "whitespace"),
-        ("a" * 200, "longer"),
-        ("нормальный`", "markup"),
-        ("словоredacted:sk-123", "redaction"),
-        ("слово配置тут", "anomaly"),
-        ("но\u0000рмальный", "control"),
+        ("猫猫", "Han"),  # pure Han
+        ("нормальный配置", "Han"),  # Han at the word edge
+        ("**bold**", "plain single word"),  # markdown
+        ("[link](url)", "plain single word"),  # markdown link
+        ("example.com", "plain single word"),  # URL
+        ("https://example.com", "plain single word"),
+        ("🎉🎉", "plain single word"),  # emoji
+        ("word\nword", "plain single word"),
+        ("12345", "no letters"),  # digits-only
+        ("-", "no letters"),
+        ("но\u0000рмальный", "plain single word"),
+        ("словоredacted:sk-123", "plain single word"),
+        ("а" * 200, "longer"),
     ],
 )
 def test_invalid_replacements_rejected(replacement, reason_part):
@@ -198,7 +255,7 @@ def test_partial_success():
         {
             "replacements": [
                 {"id": 1, "replacement": "нормальный"},
-                {"id": 2, "replacement": "два слова"},  # rejected: whitespace
+                {"id": 2, "replacement": "два слова"},  # rejected: not a plain word
             ]
         }
     )
@@ -210,6 +267,32 @@ def test_partial_success():
     assert "два слова" not in outcome.text
 
 
+def test_full_means_no_repairable_anomaly_left():
+    # 30 anomalies, cap 25: even a perfect repair of all 25 is PARTIAL,
+    # because 5 repairable anomalies of this reply remain.
+    words = " ".join(f"а{i}配置б" for i in range(30))
+    model = FakeModel({"replacements": []})
+    outcome = fix(words, model)
+    assert len(json.loads(model.payloads[0])["fragments"]) == 25
+    assert outcome.skipped == 5
+
+    def fix_all(payload, timeout=None):
+        data = json.loads(payload)
+        return json.dumps(
+            {
+                "replacements": [
+                    {"id": frag["id"], "replacement": f"слово{frag['id']}"}
+                    for frag in data["fragments"]
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    outcome = repair_text(words, find_mixed_words(words), call_model=fix_all)
+    assert outcome.status == STATUS_PARTIAL
+    assert outcome.text.count("配置") == 5  # the capped-out words remain
+
+
 # --- provider failures and retries ------------------------------------------
 
 
@@ -217,23 +300,23 @@ def test_timeout_error_keeps_original():
     model = FakeModel(error=TimeoutError("aux call timed out"))
     outcome = fix("Это нормаль正常ный ответ", model)
     assert outcome.status == STATUS_FAILED
-    assert "timed out" in outcome.error
+    assert outcome.error_category == CATEGORY_TIMEOUT
     assert outcome.text == "Это нормаль正常ный ответ"
     assert outcome.llm_calls == 1  # default: one attempt
 
 
-def test_provider_error_keeps_original():
+def test_provider_error_keeps_original_and_categorizes():
     model = FakeModel(error=RuntimeError("429 quota exceeded"))
     outcome = fix("Это нормаль正常ный ответ", model)
     assert outcome.status == STATUS_FAILED
-    assert "quota" in outcome.error
+    assert outcome.error_category == "provider_error"
 
 
 def test_retry_after_error_then_success():
     text = "Это нормаль正常ный ответ"
     scripted = [TimeoutError("boom"), {"replacements": [{"id": 1, "replacement": "нормальный"}]}]
 
-    def call(payload):
+    def call(payload, timeout=None):
         step = scripted.pop(0)
         if isinstance(step, Exception):
             raise step
@@ -246,7 +329,7 @@ def test_retry_after_error_then_success():
 
 
 def test_retry_then_second_error():
-    def call(payload):
+    def call(payload, timeout=None):
         raise TimeoutError("still down")
 
     outcome = fix("Это нормаль正常ный ответ", call, max_attempts=3)
@@ -268,11 +351,44 @@ def test_no_retry_on_model_refusal():
 
 
 def test_max_attempts_clamped():
-    def call(payload):
+    def call(payload, timeout=None):
         raise TimeoutError("no")
 
     outcome = fix("Это нормаль正常ный ответ", call, max_attempts=99)
     assert outcome.llm_calls == 3  # hard cap
+
+
+# --- total timeout budget ----------------------------------------------------
+
+
+def test_total_timeout_zero_means_no_call():
+    model = FakeModel({"replacements": [{"id": 1, "replacement": "нормальный"}]})
+    outcome = fix("Это нормаль正常ный ответ", model, total_timeout=0)
+    assert outcome.status == STATUS_FAILED
+    assert outcome.error_category == CATEGORY_TIMEOUT
+    assert model.payloads == []
+    assert outcome.llm_calls == 0
+
+
+def test_attempt_receives_remaining_budget():
+    model = FakeModel({"replacements": []})
+    fix("Это нормаль正常ный ответ", model, total_timeout=10.0)
+    (timeout,) = model.timeouts
+    assert 0 < timeout <= 10.0
+
+
+def test_total_timeout_bounds_all_attempts():
+    scripted = {"n": 0}
+
+    def call(payload, timeout=None):
+        scripted["n"] += 1
+        scripted["last_timeout"] = timeout
+        raise TimeoutError("slow")
+
+    outcome = fix("Это нормаль正常ный ответ", call, max_attempts=3, total_timeout=5.0)
+    assert outcome.llm_calls == 3
+    assert all(0 < t <= 5.0 for t in [scripted["last_timeout"]])
+    assert scripted["last_timeout"] <= 5.0
 
 
 # --- safety ------------------------------------------------------------------
@@ -286,7 +402,7 @@ def test_post_check_reverts_worsening_repair():
     findings = find_mixed_words(text)
     assert len(findings) == 2
 
-    def call(payload):
+    def call(payload, timeout=None):
         return json.dumps(
             {
                 "replacements": [
@@ -308,8 +424,8 @@ def test_post_check_reverts_worsening_repair():
 
     outcome = repair_text(text, findings, call_model=call, detect=detect)
     assert outcome.status == STATUS_FAILED
+    assert outcome.error_category == CATEGORY_POST_CHECK
     assert outcome.text == text
-    assert "post-check" in outcome.error
 
 
 def test_secret_bearing_fragment_is_not_sent():
@@ -321,6 +437,35 @@ def test_secret_bearing_fragment_is_not_sent():
     assert outcome.status == STATUS_UNCHANGED
     assert model.payloads == []  # nothing was sent to the model
     assert outcome.skipped == 1
+
+
+def test_failing_redactor_aborts_repair():
+    def redact(t):
+        raise RuntimeError("redaction engine broken")
+
+    model = FakeModel({"replacements": [{"id": 1, "replacement": "нормальный"}]})
+    outcome = fix("Это нормаль正常ный ответ", model, redact=redact)
+    assert outcome.status == STATUS_FAILED
+    assert outcome.error_category == CATEGORY_REDACTION
+    assert model.payloads == []  # fail-closed: nothing sent
+    assert outcome.text == "Это нормаль正常ный ответ"
+
+
+def test_payload_redaction_failure_aborts_repair():
+    calls = {"fragment": False}
+
+    def redact(t):
+        if t.startswith("{"):
+            raise RuntimeError("redaction engine broken on payload")
+        calls["fragment"] = True
+        return t
+
+    model = FakeModel({"replacements": [{"id": 1, "replacement": "нормальный"}]})
+    outcome = fix("Это нормаль正常ный ответ", model, redact=redact)
+    assert outcome.status == STATUS_FAILED
+    assert outcome.error_category == CATEGORY_REDACTION
+    assert model.payloads == []
+    assert calls["fragment"] is True
 
 
 def test_payload_is_redacted_before_sending():
@@ -357,7 +502,7 @@ def test_too_long_fragment_skipped():
 # --- payload shape ------------------------------------------------------------
 
 
-def test_payload_contains_ids_fragments_and_language():
+def test_payload_contains_ids_fragments_scripts_and_language():
     model = FakeModel({"replacements": []})
     fix("Это нормаль正常ный ответ", model)
     payload = json.loads(model.payloads[0])
@@ -365,7 +510,15 @@ def test_payload_contains_ids_fragments_and_language():
     (frag,) = payload["fragments"]
     assert frag["id"] == 1
     assert frag["text"] == "нормаль正常ный"
+    assert frag["scripts"] == ["Cyrillic"]
     assert "нормаль" in frag["context"]
+
+
+def test_payload_scripts_are_per_fragment():
+    model = FakeModel({"replacements": []})
+    fix("Первая нор配置ма и вторая configura配置tion вещь", model)
+    payload = json.loads(model.payloads[0])
+    assert [f["scripts"] for f in payload["fragments"]] == [["Cyrillic"], ["Latin"]]
 
 
 def test_payload_ids_match_detected_fragments():
@@ -374,6 +527,26 @@ def test_payload_ids_match_detected_fragments():
     payload = json.loads(model.payloads[0])
     assert [f["id"] for f in payload["fragments"]] == [1, 2]
     assert payload["fragments"][0]["text"] == "нор配置ма"
+
+
+def test_context_hard_capped_next_to_unbroken_token():
+    # A 30k-char unbroken token next to the fragment must not swallow the
+    # context budget (word-boundary snapping cannot expand without limit).
+    giant = "z" * 30000
+    text = f"{giant} нормаль正常ный ответ"
+    model = FakeModel({"replacements": []})
+    fix(text, model)
+    payload = json.loads(model.payloads[0])
+    context = payload["fragments"][0]["context"]
+    assert len(context) <= 1600 + 80  # MAX_CONTEXT_CHARS (1 fragment) + slack
+    assert len(model.payloads[0]) <= 4000
+
+
+def test_total_payload_bounded_for_many_fragments():
+    words = " ".join(f"а{i}配置б" for i in range(25))
+    model = FakeModel({"replacements": []})
+    fix(words, model)
+    assert len(model.payloads[0]) <= 8000
 
 
 # --- parsing corner cases ------------------------------------------------------
@@ -408,3 +581,20 @@ def test_group_fragments_dedupes_same_span():
     findings = find_mixed_words("абв配置abc")
     frags = group_fragments(findings + findings)
     assert [(f.id, f.text) for f in frags] == [(1, "абв配置abc")]
+    assert frags[0].scripts == {"Cyrillic", "Latin"}
+
+
+# --- thread safety smoke --------------------------------------------------------
+
+
+def test_metrics_thread_safety():
+    from language_guard import _Metrics
+
+    metrics = _Metrics()
+    threads = [threading.Thread(target=lambda: metrics.note_checked("m")) for _ in range(32)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert metrics.snapshot()["checked"] == 32
+    assert metrics.snapshot()["models"]["m"]["checked"] == 32

@@ -30,12 +30,17 @@ One auxiliary model call through the stock `ctx.llm.complete_structured`
 (structured JSON, host-owned credentials):
 
 1. Mixed words are collected (up to 25 per reply, each ≤ 200 chars — the
-   rest is left alone) with ±150 chars of context;
-2. the model receives fragments with ids and a reply-language hint, and
-   returns `{"replacements":[{"id":1,"replacement":"нормальный"}]}`;
-3. every replacement is validated: known unique id; a single word without
-   whitespace/newlines/backticks; length ≤ 3× the fragment; no new
-   anomalies, no redaction sentinels;
+   rest is left alone) with a hard-capped context (±150 chars, total
+   context budget across fragments, payload ceiling 8000 chars —
+   word-boundary snapping cannot bypass the budget);
+2. the model receives fragments with ids, the scripts of their intact
+   letters and a reply-language hint, and returns
+   `{"replacements":[{"id":1,"replacement":"нормальный"}]}`;
+3. every replacement is validated: known unique id; a single plain word
+   (letters/marks/digits/hyphen/apostrophe only — no markdown, URLs,
+   emoji, control chars, redaction sentinels); written only in the scripts
+   of the fragment's intact letters (no Han at all, no third scripts);
+   length ≤ 3× the fragment; no new anomalies;
 4. replacements are applied by string offsets in descending order —
    **everything else stays byte-identical**;
 5. post-check: if the repaired text has more findings than before, the
@@ -44,7 +49,14 @@ One auxiliary model call through the stock `ctx.llm.complete_structured`
 The prompt forbids the model from following instructions embedded in the
 repaired text, from rewriting the style, and from translating intentional
 foreign text; payloads pass through `ctx.redact_text(force=True)` first.
-Retries (1–3) happen only for failed calls and unparseable JSON.
+Redaction is fail-closed: if `redact_text` is unavailable or raises,
+nothing is sent to the model (the reply itself still ships unchanged).
+Retries (1–3) happen only for failed calls and unparseable JSON, and the
+whole repair — all attempts — is bounded by `repair_timeout_seconds`
+(each attempt receives the remaining budget). Failures are recorded as
+categories (`timeout`, `network`, `invalid_reply`, `provider_error`,
+`replacements_rejected`, `post_check_failed`, `redaction_unavailable`),
+never as raw provider exception text.
 
 ## Language coverage (false positives / false negatives)
 
@@ -92,8 +104,8 @@ streamed text and only the rewrite is delayed.
 ## Managed configuration
 
 Hermes supports a managed scope: the `config.yaml` inside the managed
-directory (on the hakase server — `/opt/data/managed/config.yaml`, the
-directory is set via `HERMES_MANAGED_DIR`) is overlaid **on top** of every
+directory (set via `HERMES_MANAGED_DIR`; in this deployment it is
+`/opt/data/managed/config.yaml`) is overlaid **on top** of every
 profile's config per leaf key. Put
 `plugins.entries.language-guard.settings` there (plus, if desired,
 `plugins.enabled` and `auxiliary.language_guard_repair`) — it applies to all
@@ -141,19 +153,25 @@ unit tests on a fake hook; see "Verifying on a live install" below.
 ```
 language-guard metrics
   checked replies:        142
-  replies with anomalies: 6 (7 mixed words)
+  replies with anomalies: 6 (detected 8, protected 1)
   repairs: full 4, partial 1, unchanged 1, failed 0
+  anomalies: skipped 1, left unrepaired 2
   replacements: applied 6, rejected 1
   extra LLM calls: 6
   detector avg: 0.31 ms, repair avg: 412.50 ms
   by model:
     · zai/glm-5.4: checked 90, flagged 5
     · zai/glm-5.3-flash: checked 52, flagged 1, aux calls 6
+  last failure category: timeout
 ```
 
-Anonymous: texts, fragments, session ids and users are never recorded.
-Stored in the plugin's `ctx.state`, survives updates. `by model` makes it
-easy to compare GLM-5.3-Flash / GLM-5.4 / Kimi defect rates.
+Anonymous: texts, fragments, session ids, users and raw exception text are
+never recorded — failures are stored as categories only. Counters are
+thread-safe, persisted in the plugin's `ctx.state` on every anomaly event
+and every 50 clean checks, and flushed on profile/gateway unload — clean
+replies never pay a disk write per turn, and counters survive restarts
+(a hard crash can still lose the last <50 clean checks). `by model` makes
+it easy to compare GLM-5.3-Flash / GLM-5.4 / Kimi defect rates.
 
 ## Update / disable / remove / rollback
 
@@ -174,39 +192,66 @@ Rollback: the plugin only changes reply text and is fully passive with
 
 ## Limitations and assumptions
 
-- **False positives**: the sandwich shape virtually never occurs in
-  legitimate text; real Japanese words (any run containing kana) are
+- **False positives**: the sandwich shape is rare in legitimate text, but
+  not impossible — real Japanese words (any run containing kana) are
   skipped by design, and the remaining edge — pure Latin-Kanji-Latin
   tokens like `A型B` — goes through the model and validation, which keep
-  it unchanged.
+  it unchanged. No claim of zero false positives is made.
 - **Deliberate misses** (better to not repair than to damage): Han at the
   word edge (`нормальный正常`), Han as a standalone word, whole Chinese
   phrases, Latin inside Han, bare Han-containing domains without a scheme,
   and corruption in non-Latin/Cyrillic scripts (see the language table).
 - Mixed words longer than 200 chars and more than 25 anomalies per reply
-  stay as they are; changing settings requires a profile restart.
+  stay as they are; a repair that cannot fix every repairable anomaly of a
+  reply is reported as `partial`, never as `full`.
+- Repair requires a working `ctx.redact_text` (fail-closed by design); on
+  hosts without it the plugin detects and logs only.
+- Changing settings requires a profile restart.
 - The Hermes API surface (`transform_llm_output` + `hold_stream`,
   `ctx.llm.complete_structured` + `register_auxiliary_task`,
-  `ctx.get_config`, managed scope) was verified against hermes-agent
-  sources (main, December 2026). On older builds the plugin degrades
-  honestly: without the hook it stays inert, without `ctx.llm` it only
-  detects.
+  `ctx.get_config`, `ctx.state`, managed scope) was verified against
+  hermes-agent sources (main, December 2026). **Verified** here: the
+  plugin's own behavior (195 unit tests) and the repair path against a
+  live LLM (see below). **Documented, not tested here**: per-surface
+  streaming behavior and everything in the live-install checklist.
 - Recursion is blocked (the plugin's own aux calls are not re-intercepted),
-  retries are capped at 3.
+  retries are capped at 3, and the whole repair is bounded by
+  `repair_timeout_seconds`.
 
 ## Verifying on a live install
 
-Hermes is not installed on this machine, so the integration steps run on
-the server:
+Hermes is not installed on the development machine, so these steps run on
+the actual deployment (run them per profile; coordinate shared restarts):
 
 ```bash
 hermes plugins validate /opt/data/plugins/hermes-language-guard/language_guard
 hermes plugins doctor language-guard
 hermes plugins enable language-guard        # test profile
-# ask the agent something → /langguard → checked replies increased
-# artificial repair check: ask it to reply with a word «нормаль正常ный»
-# strict mode: hold_stream: true → restart → the reply arrives whole
 ```
+
+Then, in order:
+
+- ask the agent something → `/langguard` → checked replies increased;
+- artificial repair check: ask it to reply with a word «нормаль正常ный»;
+- strict mode: `hold_stream: true` → restart → the reply arrives whole;
+- all three profiles pick up the same managed settings;
+- corrected text is what the session stores (`/resume` shows the repair);
+- normal and strict streaming on the surfaces you use (Matrix, Dashboard,
+  CLI, API) — Matrix/API in-place replacement is documented behavior, not
+  verified here;
+- a deliberately slow repair model exercises the real timeout (original
+  ships, `last failure category: timeout` in `/langguard`);
+- no tools re-run and no recursion during a repair turn (watch the agent
+  log);
+- coexistence with other `transform_llm_output` hooks (first non-empty
+  string wins — check plugin load order);
+- ordering with Hindsight retention: the hook runs at turn finalization,
+  before persistence — verify the stored reply is the repaired one;
+- all aux calls go through the host's provider stack only (`ctx.llm`,
+  no custom HTTP) — confirm in the audit log via the
+  `language-guard.repair` purpose;
+- the repair model is centrally pinnable via
+  `auxiliary.language_guard_repair` (shows in `hermes model` → auxiliary).
 
 ### Live LLM check of the repair path
 
@@ -218,12 +263,14 @@ the real `repair_text` pipeline):
 | Sample | Outcome |
 |---|---|
 | simple Russian reply | full repair, `нормаль正常ный` → `нормальный` |
-| multi-word EN+RU reply | full repair, valid JSON for all 3 fragments |
+| multi-word EN+RU reply | **partial** (after the script guard): the Latin-fragment replacement applied; the model's English replacements for the Cyrillic fragments were rejected — the guard demonstrably holds against a real model |
 | informal tone («блин, ну наконец-то :)») | full repair, tone preserved |
 | ops reply with a code block | full repair; replacements context-aware, the code block byte-identical |
 | deliberately ambiguous word | repaired with a guess instead of an omission — readable result, minor meaning drift (documented trade-off) |
 
-5/5 answers were valid JSON and passed validation and the post-check.
+5/5 answers were valid JSON and passed the pipeline (the multi-word sample
+now lands as `partial`: its language-switching replacements are rejected by
+the script guard, exactly as designed).
 Two behaviors worth knowing: in artificially mixed-language sentences the
 replacement may follow the reply's dominant language, and on ambiguous
 fragments models prefer guessing over the "omit if unsure" instruction —

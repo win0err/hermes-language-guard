@@ -36,7 +36,7 @@ plugins:
       settings:
         enabled: true                # master switch
         repair: true                 # false = detect and log only
-        repair_timeout_seconds: 20   # aux call bound; on timeout keep original
+        repair_timeout_seconds: 20   # total budget for all attempts; timeout = keep original
         repair_max_attempts: 1       # 1–3; retries failed calls only
         hold_stream: false           # strict mode: final text only
         metrics: true                # anonymous counters (/langguard)
@@ -58,7 +58,7 @@ Central management of all profiles goes through the managed config (`/opt/data/m
 ## Development
 
 ```bash
-python3 -m pytest            # 152+ tests
+python3 -m pytest            # 195 tests
 python3 bench/benchmark.py   # ~0.4 ms on a clean 10 KiB reply
 ruff check . && ruff format --check .
 ```

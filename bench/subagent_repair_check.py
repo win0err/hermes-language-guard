@@ -43,7 +43,9 @@ def main() -> None:
         findings = detector.find_mixed_words(text)
         spans = detector.protected_spans(text)
         actionable = [f for f in findings if not detector.is_protected(f.start, f.end, spans)]
-        outcome = repair.repair_text(text, actionable, call_model=lambda payload, raw=raw: raw)
+        outcome = repair.repair_text(
+            text, actionable, call_model=lambda payload, timeout=None, raw=raw: raw
+        )
 
         print(f"  status: {outcome.status}  (fragments: {[f.text for f in actionable]})")
         for item in outcome.applied:

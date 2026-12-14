@@ -15,7 +15,7 @@ class Reply:
         self.mapping = mapping
         self.payloads = []
 
-    def __call__(self, payload: str):
+    def __call__(self, payload: str, timeout: float | None = None):
         self.payloads.append(payload)
         return json.dumps(self.mapping, ensure_ascii=False)
 
@@ -78,7 +78,7 @@ def test_only_protected_anomalies_mean_no_llm_call():
 
 
 def test_many_anomalies_single_call():
-    words = " ".join(f"а{i}配置б" for i in range(10))
+    words = " ".join(f"a{i}配置b" for i in range(10))
     reply = Reply({"replacements": [{"id": i, "replacement": f"word{i}"} for i in range(1, 11)]})
     _findings, outcome = run_pipeline(words, reply)
     assert len(reply.payloads) == 1
