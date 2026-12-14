@@ -185,9 +185,9 @@ it easy to compare GLM-5.3-Flash / GLM-5.4 / Kimi defect rates.
 
 ```bash
 # Update
-# Option A (per-profile install):
+# Option A (plugin install, per profile):
 hermes plugins update language-guard && hermes gateway restart
-# Option B (shared clone):
+# Option B (shared clone outside ~/.hermes, e.g. /opt/data/plugins/):
 git -C /opt/data/plugins/hermes-language-guard pull && hermes gateway restart
 
 # Disable (all profiles): in the managed config.yaml set

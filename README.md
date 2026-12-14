@@ -28,17 +28,20 @@ It does not strip characters and does not ban languages: `GLM模型`,
 
 ## Install
 
-One shared copy for all profiles (sources live outside `~/.hermes` and
-survive container rebuilds):
+```bash
+hermes plugins install https://github.com/win0err/hermes-language-guard.git#language_guard --enable
+```
+
+The `#language_guard` fragment points the installer at the plugin directory
+inside the repository: it installs flat under the plugin's manifest name,
+without the repository's docs and tests, and stays updatable via
+`hermes plugins update language-guard`.
+
+**Multiple profiles sharing one code copy**: install once, then symlink the
+installed directory into the other profiles:
 
 ```bash
-git clone https://github.com/win0err/hermes-language-guard.git /opt/data/plugins/hermes-language-guard
-
-ln -sfn /opt/data/plugins/hermes-language-guard/language_guard ~/.hermes/plugins/language-guard
-# repeat for every profile (~/.hermes-<profile>/plugins/...)
-
-hermes plugins enable language-guard   # accept the regex dependency install
-hermes gateway restart
+ln -sfn ~/.hermes/plugins/language-guard ~/.hermes-<profile>/plugins/language-guard
 ```
 
 Verify: `hermes plugins list`, then ask the agent anything and send `/langguard`.
