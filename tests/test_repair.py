@@ -143,6 +143,16 @@ def test_model_returns_zero_replacements_is_unchanged():
     assert outcome.llm_calls == 1
 
 
+def test_model_refuses_false_positive_and_text_survives():
+    # The model decides the flagged token is intentional (A型B-style) and
+    # returns no replacement: the reply must ship byte-identical.
+    model = FakeModel({"replacements": []})
+    outcome = fix("Класс A型B встречается редко.", model)
+    assert outcome.status == STATUS_UNCHANGED
+    assert outcome.text == "Класс A型B встречается редко."
+    assert outcome.rejected == []
+
+
 # --- invalid model output ---------------------------------------------------
 
 
