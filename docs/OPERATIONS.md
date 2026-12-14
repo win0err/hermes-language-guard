@@ -177,13 +177,17 @@ it easy to compare GLM-5.3-Flash / GLM-5.4 / Kimi defect rates.
 
 ```bash
 # Update
-cd /opt/data/plugins/hermes-language-guard && git pull && hermes gateway restart
+# Option A (per-profile install):
+hermes plugins update language-guard && hermes gateway restart
+# Option B (shared clone):
+git -C /opt/data/plugins/hermes-language-guard pull && hermes gateway restart
 
 # Disable (all profiles): in the managed config.yaml set
 #   plugins.entries.language-guard.settings.enabled: false
 # then restart.
 
-# Remove: drop the symlinks from every profile, remove language-guard
+# Remove: for option B drop the symlinks from every profile, for option A
+# run `hermes plugins remove language-guard`; then remove language-guard
 # from plugins.enabled and the plugins.entries.language-guard section.
 ```
 
@@ -224,7 +228,11 @@ Hermes is not installed on the development machine, so these steps run on
 the actual deployment (run them per profile; coordinate shared restarts):
 
 ```bash
-hermes plugins validate /opt/data/plugins/hermes-language-guard/language_guard
+# For a shared clone (option B) the plugin dir is
+# /opt/data/plugins/hermes-language-guard/language_guard; for a
+# per-profile install (option A) it is
+# ~/.hermes/plugins/hermes-language-guard.
+hermes plugins validate <plugin-dir>
 hermes plugins doctor language-guard
 hermes plugins enable language-guard        # test profile
 ```

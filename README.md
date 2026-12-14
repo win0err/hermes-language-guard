@@ -11,10 +11,21 @@ It does not strip characters and does not ban languages: `GLM模型`, `Слов�
 
 ## Install
 
-The plugin is the `language_guard/` directory. Keep the sources in one place and symlink them into profiles:
+The plugin is the `language_guard/` directory.
+
+**Option A — quick, per profile** (Hermes clones it into the profile's
+plugins directory):
 
 ```bash
-git clone <repository> /opt/data/plugins/hermes-language-guard
+hermes plugins install win0err/hermes-language-guard --enable
+```
+
+**Option B — one shared copy for all profiles** (recommended for
+multi-profile setups; sources live outside `~/.hermes` and survive
+container rebuilds):
+
+```bash
+git clone https://github.com/win0err/hermes-language-guard.git /opt/data/plugins/hermes-language-guard
 
 ln -sfn /opt/data/plugins/hermes-language-guard/language_guard ~/.hermes/plugins/language-guard
 # repeat for every profile (~/.hermes-<profile>/plugins/...)
@@ -22,6 +33,9 @@ ln -sfn /opt/data/plugins/hermes-language-guard/language_guard ~/.hermes/plugins
 hermes plugins enable language-guard   # accept the regex dependency install
 hermes gateway restart
 ```
+
+Updates for option B: `git -C /opt/data/plugins/hermes-language-guard pull`
++ restart; for option A: `hermes plugins update language-guard`.
 
 Verify: `hermes plugins list`, then ask the agent anything and send `/langguard`.
 
