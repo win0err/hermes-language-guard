@@ -1,0 +1,16 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# PEP 8 + imports + pyupgrade + bugbear + implicit-str-concat + ruff-native.
+# Broad `except Exception` (BLE001) and silent except-pass (S110) in the
+# fail-open paths are deliberate design, not lint errors.
+# RUF001/002/003: Cyrillic test data is intentionally full of characters
+# that look like Latin — that is the bug class this plugin hunts.
+select = ["E", "W", "F", "I", "UP", "B", "ISC", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]

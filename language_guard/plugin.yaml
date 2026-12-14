@@ -1,0 +1,44 @@
+name: language-guard
+version: 1.0.0
+description: >-
+  Detect and repair accidental Han-script corruption inside Russian/English
+  words in final LLM replies (нормаль正常ный / configura配置tion) with one
+  bounded auxiliary LLM call. Clean replies pass through with no extra calls.
+author: win0err
+license: MIT
+tags: [quality, language, glitch, repair]
+provides_hooks:
+  - transform_llm_output
+python_dependencies:
+  - "regex>=2024.11.6"
+config_schema:
+  enabled:
+    type: bool
+    default: true
+    label: "Enabled"
+    description: "Master switch; disables every hook when off."
+  repair:
+    type: bool
+    default: true
+    label: "Repair enabled"
+    description: "Off = detect and log only, no extra LLM calls."
+  repair_timeout_seconds:
+    type: float
+    default: 20.0
+    label: "Repair timeout (s)"
+    description: "Upper bound for the auxiliary repair call; on timeout the original reply is kept."
+  repair_max_attempts:
+    type: int
+    default: 1
+    label: "Repair attempts"
+    description: "1–3; retries only failed/invalid model calls, never the model's own refusals."
+  hold_stream:
+    type: bool
+    default: false
+    label: "Strict mode (hold stream)"
+    description: "Withhold the reply until checked: no streaming, only the final (repaired) text is delivered. Applies after profile/gateway restart."
+  metrics:
+    type: bool
+    default: true
+    label: "Metrics enabled"
+    description: "Anonymous counters (never message content). View with /langguard."
