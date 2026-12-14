@@ -1,28 +1,35 @@
-# language-guard
+# Language Guard for Hermes Agent
 
-A [Hermes Agent](https://github.com/NouResearch/hermes-agent) plugin that repairs "mixed" words in LLM replies — Han (Chinese) characters stuck *inside* a Russian or English word (a classic glitch of GLM and other CJK-heavy models):
+Detects and repairs "mixed" words in LLM replies — Han (Chinese) characters
+stuck *inside* a Russian or English word (a classic glitch of GLM and other
+CJK-heavy models):
 
 ```
 Это нормаль正常ный ответ   →   Это нормальный ответ
 Use the configura配置tion  →   Use the configuration
 ```
 
-It does not strip characters and does not ban languages: `GLM模型`, `Слово 猫 означает кошку`, `测试API接口` are left untouched. Code, URLs and quotations are protected. Clean replies pass through with zero extra LLM calls (detection of a 10 KiB reply ≈ 0.4 ms). Any error or timeout keeps the reply as-is (fail-open).
+It does not strip characters and does not ban languages: `GLM模型`,
+`Слово 猫 означает кошку`, `测试API接口` are left untouched.
+
+## How it works
+
+- **Detection** — exactly one damage shape: a Han run between Latin/Cyrillic
+  letters within a single word (Unicode Script Properties, no word lists).
+  Legitimate multilingual text never has this shape; code, URLs and
+  quotations are protected spans; clean replies cost one regex scan.
+- **Repair** — one bounded auxiliary LLM call with no tools and host-owned
+  credentials, redacted before sending. Every replacement is validated
+  (single plain word, the fragment's own scripts, sane size, no new
+  anomalies) and applied by exact offsets — **everything else stays
+  byte-identical**.
+- **Fail-open** — any error, timeout or invalid configuration keeps the
+  reply as-is. Clean replies pass through with zero extra LLM calls.
 
 ## Install
 
-The plugin is the `language_guard/` directory.
-
-**Option A — quick, per profile** (Hermes clones it into the profile's
-plugins directory):
-
-```bash
-hermes plugins install win0err/hermes-language-guard --enable
-```
-
-**Option B — one shared copy for all profiles** (recommended for
-multi-profile setups; sources live outside `~/.hermes` and survive
-container rebuilds):
+One shared copy for all profiles (sources live outside `~/.hermes` and
+survive container rebuilds):
 
 ```bash
 git clone https://github.com/win0err/hermes-language-guard.git /opt/data/plugins/hermes-language-guard
@@ -34,14 +41,13 @@ hermes plugins enable language-guard   # accept the regex dependency install
 hermes gateway restart
 ```
 
-Updates for option B: `git -C /opt/data/plugins/hermes-language-guard pull`
-+ restart; for option A: `hermes plugins update language-guard`.
-
 Verify: `hermes plugins list`, then ask the agent anything and send `/langguard`.
 
 ## Configuration
 
-Settings live under `plugins.entries.language-guard.settings` (the profile's effective config; also shown in the Desktop and editable via `hermes plugins config language-guard`):
+Settings live under `plugins.entries.language-guard.settings` (the profile's
+effective config, managed overlay included; also editable in the Desktop and
+via `hermes plugins config language-guard`):
 
 ```yaml
 plugins:
@@ -50,13 +56,14 @@ plugins:
       settings:
         enabled: true                # master switch
         repair: true                 # false = detect and log only
-        repair_timeout_seconds: 20   # total budget for all attempts; timeout = keep original
+        repair_timeout_seconds: 20   # total budget for all repair attempts
         repair_max_attempts: 1       # 1–3; retries failed calls only
         hold_stream: false           # strict mode: final text only
         metrics: true                # anonymous counters (/langguard)
 ```
 
-Repair runs through the auxiliary slot `language_guard_repair`, so the model can be pinned centrally:
+The repair model can be pinned centrally through the plugin's auxiliary slot
+(default: the profile's active model, no separate API keys):
 
 ```yaml
 auxiliary:
@@ -65,19 +72,21 @@ auxiliary:
     model: <model>
 ```
 
-By default it follows the profile's active model; no separate API keys are needed.
+## Documentation
 
-Central management of all profiles goes through the managed config (`/opt/data/managed/config.yaml`): Hermes overlays it on top of every profile, so no per-profile duplication. Updates, removal, rollback, streaming details and limitations — in [docs/OPERATIONS.md](docs/OPERATIONS.md).
+[docs/OPERATIONS.md](docs/OPERATIONS.md) — managed configuration, streaming
+modes, language coverage, repair internals, updates and rollback,
+limitations.
 
 ## Development
 
 ```bash
-python3 -m pytest            # 196 tests
-python3 bench/benchmark.py   # ~0.4 ms on a clean 10 KiB reply
+python3 -m pytest
+python3 bench/benchmark.py
 ruff check . && ruff format --check .
 ```
 
-Code: `detector.py` (detection + protected spans, pure Python), `repair.py` (replacement validation and application), `__init__.py` (Hermes integration). MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
 
 ---
 _Vibecoded by [Sergei Kolesnikov](https://github.com/win0err)_
