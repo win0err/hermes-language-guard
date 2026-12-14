@@ -6,9 +6,9 @@ import pytest
 
 from language_guard.detector import (
     Finding,
-    dominant_reply_language,
     find_mixed_words,
     is_protected,
+    letter_scripts,
     protected_spans,
 )
 
@@ -220,22 +220,21 @@ def test_japanese_kanji_between_latin_rare_edge():
     assert flagged_words("A型B") == ["A型B"]
 
 
-# --- language hint ---------------------------------------------------------
+# --- letter scripts --------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "text,expected",
+    "word,expected",
     [
-        ("Привет, как дела?", "Russian"),
-        ("Hello there, general Kenobi", "English"),
-        ("今天天气很好", "Chinese"),
-        ("Слово 猫 означает кошку", "Russian"),
-        ("GLM模型 is big", "English"),
-        ("", "unknown"),
+        ("нормаль正常ный", {"Cyrillic"}),
+        ("configura配置tion", {"Latin"}),
+        ("абв配置abc", {"Cyrillic", "Latin"}),
+        ("猫", set()),
+        ("GLM模型", {"Latin"}),
     ],
 )
-def test_dominant_reply_language(text, expected):
-    assert dominant_reply_language(text) == expected
+def test_letter_scripts(word, expected):
+    assert letter_scripts(word) == frozenset(expected)
 
 
 # --- protected spans -------------------------------------------------------

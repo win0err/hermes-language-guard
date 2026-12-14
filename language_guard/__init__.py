@@ -128,20 +128,31 @@ class _Metrics:
 
     # -- events -----------------------------------------------------------
 
-    def note_checked(self, model: str = "") -> None:
+    def note_checked(self, model: str = "", detect_ms: float = 0.0) -> None:
+        """Every reply, clean or not: count it and its detection time."""
         with self._lock:
             self._c["checked"] += 1
             self._row(model)["checked"] += 1
+            self._c["detect_ms"] += detect_ms
+            self._c["detect_n"] += 1
             self._checked_since_persist += 1
             if self._checked_since_persist >= _CHECK_PERSIST_EVERY:
                 self._persist_locked()
 
-    def note_flagged(self, detected: int, protected: int, model: str = "") -> None:
+    def note_flagged(self, detected: int, protected: int, actionable: int, model: str = "") -> None:
         with self._lock:
             self._c["flagged"] += 1
+            self._c["flagged_actionable"] += 1 if actionable else 0
             self._c["anomalies_detected"] += detected
             self._c["anomalies_protected"] += protected
             self._row(model)["flagged"] += 1
+            self._persist_locked()
+
+    def note_left(self, count: int) -> None:
+        """Repairable anomalies left unrepaired without a repair attempt
+        (observe mode: repair disabled, ctx.llm or redaction unavailable)."""
+        with self._lock:
+            self._c["anomalies_left"] += count
             self._persist_locked()
 
     def note_redaction_unavailable(self) -> None:
@@ -153,14 +164,12 @@ class _Metrics:
         self,
         status: str,
         *,
-        detected: int = 0,
         protected: int = 0,
         skipped: int = 0,
         left: int = 0,
         applied: int = 0,
         rejected: int = 0,
         llm_calls: int = 0,
-        detect_ms: float = 0.0,
         repair_ms: float = 0.0,
         model: str = "",
         repair_model: str = "",
@@ -173,8 +182,6 @@ class _Metrics:
             self._c["replacements_applied"] += applied
             self._c["replacements_rejected"] += rejected
             self._c["llm_calls"] += llm_calls
-            self._c["detect_ms"] += detect_ms
-            self._c["detect_n"] += 1
             if llm_calls or repair_ms:
                 self._c["repair_ms"] += repair_ms
                 self._c["repair_n"] += 1
@@ -198,7 +205,8 @@ class _Metrics:
             f"  checked replies:        {c['checked']}",
             (
                 f"  replies with anomalies: {c['flagged']} "
-                f"(detected {c['anomalies_detected']}, protected {c['anomalies_protected']})"
+                f"(actionable {c['flagged_actionable']}; detected {c['anomalies_detected']}, "
+                f"protected {c['anomalies_protected']})"
             ),
             (
                 f"  repairs: full {c['repairs_full']}, partial {c['repairs_partial']}, "
@@ -293,6 +301,7 @@ class _Metrics:
         return {
             "checked": 0,
             "flagged": 0,
+            "flagged_actionable": 0,
             "anomalies_detected": 0,
             "anomalies_protected": 0,
             "anomalies_skipped": 0,
@@ -492,7 +501,7 @@ class _Guard:
         detect_ms = (time.perf_counter() - t0) * 1000.0
 
         if settings.metrics:
-            self._metrics.note_checked(model)
+            self._metrics.note_checked(model, detect_ms)
         if not findings:
             return None
 
@@ -500,7 +509,7 @@ class _Guard:
         actionable = [f for f in findings if not _detector.is_protected(f.start, f.end, spans)]
         protected = len(findings) - len(actionable)
         if settings.metrics:
-            self._metrics.note_flagged(len(findings), protected, model)
+            self._metrics.note_flagged(len(findings), protected, len(actionable), model)
         if not actionable:
             logger.info(
                 "language-guard: %d mixed word(s) all in protected spans; reply unchanged",
@@ -514,6 +523,8 @@ class _Guard:
                 "%d mixed word(s) left as-is",
                 len(actionable),
             )
+            if settings.metrics:
+                self._metrics.note_left(len(actionable))
             return None
         if self._redactor is None:
             # Fail-closed for outbound data: no redaction, no model call.
@@ -523,6 +534,7 @@ class _Guard:
             )
             if settings.metrics:
                 self._metrics.note_redaction_unavailable()
+                self._metrics.note_left(len(actionable))
             return None
         logger.info(
             "language-guard: %d mixed word(s) in reply (model=%s); repairing",
@@ -569,14 +581,11 @@ class _Guard:
         if settings.metrics:
             self._metrics.note_repair(
                 outcome.status,
-                detected=len(findings),
-                protected=protected,
                 skipped=outcome.skipped,
                 left=max(0, len(actionable) - len(outcome.applied)),
                 applied=len(outcome.applied),
                 rejected=len(outcome.rejected),
                 llm_calls=outcome.llm_calls,
-                detect_ms=detect_ms,
                 repair_ms=repair_ms,
                 model=model,
                 repair_model=repair_info.get("model", ""),
@@ -592,12 +601,11 @@ class _Guard:
             )
             return outcome.text
         if outcome.error:
-            # Category at WARNING (never raw provider text); detail at DEBUG.
+            # Only the safe category is ever logged, never raw provider text.
             logger.warning(
                 "language-guard: repair failed (%s); original kept",
                 outcome.error_category or "unknown",
             )
-            logger.debug("language-guard: repair failure detail: %s", outcome.error)
         return None
 
     @staticmethod

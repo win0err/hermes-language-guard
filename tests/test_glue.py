@@ -468,5 +468,49 @@ def test_anomaly_counters_split():
     snapshot = fake.state.store["metrics"]
     assert snapshot["anomalies_detected"] == 2
     assert snapshot["anomalies_protected"] == 1
+    assert snapshot["flagged_actionable"] == 1
     assert snapshot["anomalies_left"] == 0
     assert snapshot["replacements_applied"] == 1
+
+
+def test_metrics_left_counted_in_observe_mode():
+    fake = FakeCtx({"repair": False})
+    register(fake)
+    assert fake.call_hook("Это нормаль正常ный ответ") is None
+    snapshot = fake.state.store["metrics"]
+    assert snapshot["flagged"] == 1
+    assert snapshot["flagged_actionable"] == 1
+    assert snapshot["anomalies_left"] == 1
+    assert snapshot["llm_calls"] == 0
+
+
+def test_metrics_left_counted_when_redaction_unavailable():
+    class NoRedactCtx(FakeCtx):
+        redact_text = None  # type: ignore[assignment]
+
+    fake = NoRedactCtx()
+    register(fake)
+    assert fake.call_hook("Это нормаль正常ный ответ") is None
+    snapshot = fake.state.store["metrics"]
+    assert snapshot["anomalies_left"] == 1
+    assert snapshot["repairs_redaction_unavailable"] == 1
+
+
+def test_metrics_protected_only_reply_not_actionable():
+    fake = FakeCtx()
+    register(fake)
+    assert fake.call_hook("Код: `нормаль正常ный` и всё.") is None
+    snapshot = fake.state.store["metrics"]
+    assert snapshot["flagged"] == 1
+    assert snapshot["flagged_actionable"] == 0
+    assert snapshot["anomalies_left"] == 0
+    assert fake.llm.calls == []
+
+
+def test_metrics_detection_timing_covers_clean_replies(ctx):
+    assert ctx.call_hook("чистый ответ") is None
+    report = ctx.commands["langguard"]("")
+    line = next(entry for entry in report.splitlines() if "detector avg" in entry)
+    detector_part = line.split(",")[0]
+    assert "n/a" not in detector_part  # clean replies count toward detection timing
+    assert "n/a" in line.split(",")[1]  # no repair happened for this reply

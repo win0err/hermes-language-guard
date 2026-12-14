@@ -34,7 +34,7 @@ from typing import Any
 
 import regex
 
-from .detector import Finding, dominant_reply_language, find_mixed_words, letter_scripts
+from .detector import Finding, find_mixed_words, letter_scripts
 
 #: Model-facing contract: a spot-repair job, not a rewrite.
 INSTRUCTIONS = """You are a language corruption repair assistant.
@@ -115,6 +115,7 @@ CATEGORY_PROVIDER = "provider_error"
 CATEGORY_REJECTED = "replacements_rejected"
 CATEGORY_POST_CHECK = "post_check_failed"
 CATEGORY_REDACTION = "redaction_unavailable"
+CATEGORY_PAYLOAD = "payload_too_large"
 
 # A replacement may only contain letters, combining marks, ASCII digits,
 # hyphen and apostrophes — nothing markdown-, URL- or emoji-shaped.
@@ -254,12 +255,18 @@ def repair_text(
     if not fragments:
         return RepairOutcome(text, STATUS_UNCHANGED, skipped=skipped)
 
-    payload = _build_payload(text, fragments)
+    payload, included = _build_payload(text, fragments)
+    skipped += len(fragments) - len(included)
+    if not included:
+        return RepairOutcome(text, STATUS_UNCHANGED, skipped=skipped)
     if redact is not None:
         try:
             payload = redact(payload)
         except Exception:
             return _failed(text, skipped, CATEGORY_REDACTION, "redaction failed on the payload")
+        if len(payload) > MAX_PAYLOAD_CHARS:
+            # Redaction inflated the payload past the hard limit: do not send.
+            return _failed(text, skipped, CATEGORY_PAYLOAD, "payload exceeds the size limit")
 
     attempts = max(1, min(3, max_attempts))
     non_retryable = (CATEGORY_REJECTED, CATEGORY_POST_CHECK)
@@ -281,7 +288,7 @@ def repair_text(
             timeout = remaining
         else:
             timeout = None
-        outcome = _attempt(text, grouped, fragments, payload, call_model, detect, skipped, timeout)
+        outcome = _attempt(text, grouped, included, payload, call_model, detect, skipped, timeout)
         total_calls += outcome.llm_calls
         if outcome.status != STATUS_FAILED or outcome.error_category in non_retryable:
             break
@@ -312,12 +319,14 @@ def _failed(
 
 
 def _error_category(exc: Exception) -> str:
+    # PermissionError (and TimeoutError) are OSError subclasses: check them
+    # before the generic network branch.
     if isinstance(exc, TimeoutError):
         return CATEGORY_TIMEOUT
-    if isinstance(exc, (ConnectionError, OSError)):
-        return CATEGORY_NETWORK
     if isinstance(exc, PermissionError):
         return CATEGORY_FORBIDDEN
+    if isinstance(exc, (ConnectionError, OSError)):
+        return CATEGORY_NETWORK
     if isinstance(exc, ValueError):
         return CATEGORY_INVALID_REPLY
     return CATEGORY_PROVIDER
@@ -390,34 +399,50 @@ def _attempt(
     )
 
 
-def _build_payload(text: str, fragments: list[Fragment]) -> str:
-    budget = max(80, MAX_CONTEXT_CHARS // len(fragments))
-    payload = {
-        "expected_language": dominant_reply_language(text),
-        "fragments": [
-            {
-                "id": frag.id,
-                "text": frag.text,
-                "scripts": sorted(frag.scripts),
-                "context": _context_window(text, frag, budget),
-            }
-            for frag in fragments
-        ],
-    }
-    serialized = json.dumps(payload, ensure_ascii=False, indent=1)
-    if len(serialized) <= MAX_PAYLOAD_CHARS:
-        return serialized
-    # Hard ceiling reached (pathological inputs): minimal fixed contexts.
-    payload["fragments"] = [
-        {
-            "id": frag.id,
-            "text": frag.text,
-            "scripts": sorted(frag.scripts),
-            "context": _minimal_context(text, frag),
+def _build_payload(text: str, fragments: list[Fragment]) -> tuple[str, list[Fragment]]:
+    """Serialize the payload for ``fragments``, enforcing MAX_PAYLOAD_CHARS.
+
+    Returns ``(serialized, included)``: trailing fragments are dropped (and
+    reported back as skipped) until the serialized payload fits; a single
+    remaining fragment falls back to a minimal fixed context; if even that
+    cannot fit (a ceiling smaller than any payload), nothing is included
+    and nothing is sent.
+    """
+    included = fragments
+    minimal = False
+    while True:
+        budget = max(80, MAX_CONTEXT_CHARS // len(included))
+        payload = {
+            "fragments": [
+                {
+                    "id": frag.id,
+                    "text": frag.text,
+                    "scripts": sorted(frag.scripts),
+                    "context": (
+                        _minimal_context(text, frag)
+                        if minimal
+                        else _context_window(text, frag, budget)
+                    ),
+                }
+                for frag in included
+            ],
         }
-        for frag in fragments
-    ]
-    return json.dumps(payload, ensure_ascii=False, indent=1)
+        serialized = json.dumps(payload, ensure_ascii=False, indent=1)
+        if len(serialized) <= MAX_PAYLOAD_CHARS:
+            return serialized, included
+        if len(included) > 1:
+            included = included[:-1]
+            continue
+        if not minimal:
+            minimal = True
+            continue
+        return serialized, []
+
+
+def _minimal_context(text: str, frag: Fragment) -> str:
+    start = max(0, frag.start - 30)
+    end = min(len(text), frag.end + 30)
+    return text[start:end]
 
 
 def _context_window(text: str, frag: Fragment, cap: int) -> str:
@@ -440,12 +465,6 @@ def _context_window(text: str, frag: Fragment, cap: int) -> str:
     if end < len(text):
         snippet = snippet.rstrip() + "…"
     return snippet
-
-
-def _minimal_context(text: str, frag: Fragment) -> str:
-    start = max(0, frag.start - 30)
-    end = min(len(text), frag.end + 30)
-    return text[start:end]
 
 
 def _script_violation(replacement: str, allowed: frozenset) -> str | None:

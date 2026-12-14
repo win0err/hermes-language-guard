@@ -102,20 +102,6 @@ def is_protected(start: int, end: int, spans: list[Span]) -> bool:
     return any(start < s_end and s_start < end for s_start, s_end in spans)
 
 
-def dominant_reply_language(text: str) -> str:
-    """Rough language hint for the repair prompt, from a letter-script census."""
-    if not text:
-        return "unknown"
-    cyrillic = len(_CYRILLIC_LETTER.findall(text))
-    latin = len(_LATIN_LETTER.findall(text))
-    han = len(_HAN_ANY.findall(text))
-    if han > (cyrillic + latin):
-        return "Chinese"
-    if cyrillic >= latin:
-        return "Russian" if cyrillic else ("English" if latin else "unknown")
-    return "English"
-
-
 def letter_scripts(word: str) -> frozenset[str]:
     """Scripts of the Latin/Cyrillic letters present in ``word`` (Han ignored).
 

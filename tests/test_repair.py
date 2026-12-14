@@ -512,11 +512,11 @@ def test_too_long_fragment_skipped():
 # --- payload shape ------------------------------------------------------------
 
 
-def test_payload_contains_ids_fragments_scripts_and_language():
+def test_payload_contains_ids_fragments_scripts():
     model = FakeModel({"replacements": []})
     fix("Это нормаль正常ный ответ", model)
     payload = json.loads(model.payloads[0])
-    assert payload["expected_language"] == "Russian"
+    assert set(payload) == {"fragments"}  # no global language hint by design
     (frag,) = payload["fragments"]
     assert frag["id"] == 1
     assert frag["text"] == "нормаль正常ный"
@@ -608,3 +608,88 @@ def test_metrics_thread_safety():
         t.join()
     assert metrics.snapshot()["checked"] == 32
     assert metrics.snapshot()["models"]["m"]["checked"] == 32
+
+
+# --- payload hard limit -----------------------------------------------------------
+
+
+def test_payload_hard_limit_drops_trailing_fragments(monkeypatch):
+    from language_guard import repair as repair_mod
+
+    monkeypatch.setattr(repair_mod, "MAX_PAYLOAD_CHARS", 600)
+    words = " ".join(f"а{i}配置б" for i in range(20))
+    model = FakeModel({"replacements": []})
+    outcome = fix(words, model)
+    payload = json.loads(model.payloads[0])
+    assert len(model.payloads[0]) <= 600
+    assert len(payload["fragments"]) < 20
+    assert outcome.skipped == 20 - len(payload["fragments"])
+
+
+def test_payload_hard_limit_single_fragment_shrinks_context(monkeypatch):
+    from language_guard import repair as repair_mod
+
+    monkeypatch.setattr(repair_mod, "MAX_PAYLOAD_CHARS", 400)
+    model = FakeModel({"replacements": []})
+    outcome = fix("Это нормаль正常ный ответ", model)
+    assert len(model.payloads[0]) <= 400
+    assert len(json.loads(model.payloads[0])["fragments"]) == 1
+    assert outcome.skipped == 0
+
+
+def test_payload_hard_limit_impossible_fit_sends_nothing(monkeypatch):
+    from language_guard import repair as repair_mod
+
+    monkeypatch.setattr(repair_mod, "MAX_PAYLOAD_CHARS", 50)  # below any payload
+    model = FakeModel({"replacements": []})
+    outcome = fix("Это нормаль正常ный ответ", model)
+    assert model.payloads == []
+    assert outcome.skipped == 1
+    assert outcome.status == STATUS_UNCHANGED
+
+
+def test_redaction_inflating_payload_aborts():
+    def redact(t):
+        if t.startswith("{"):  # the serialized payload: inflate it
+            return t + "«redacted:sk-very-long-secret-marker»" * 400
+        return t  # fragments stay unchanged
+
+    model = FakeModel({"replacements": []})
+    outcome = fix("Это нормаль正确ный ответ", model, redact=redact)
+    assert outcome.status == STATUS_FAILED
+    assert outcome.error_category == "payload_too_large"
+    assert model.payloads == []
+
+
+# --- error categories --------------------------------------------------------------
+
+
+def test_error_category_permission_error_beats_oserror():
+    from language_guard.repair import _error_category
+
+    assert _error_category(PermissionError("trust gate")) == "forbidden"
+    assert _error_category(TimeoutError("t")) == "timeout"
+    assert _error_category(ConnectionError("c")) == "network"
+
+
+# --- total timeout with a fake clock ------------------------------------------------
+
+
+def test_budget_exhaustion_stops_retries(monkeypatch):
+    from language_guard import repair as repair_mod
+
+    clock = {"now": 0.0}
+
+    def fake_monotonic():
+        return clock["now"]
+
+    monkeypatch.setattr(repair_mod.time, "monotonic", fake_monotonic)
+
+    def slow_call(payload, timeout=None):
+        clock["now"] += 10.0  # each attempt eats the whole 10s budget
+        raise TimeoutError("slow")
+
+    outcome = fix("Это нормаль正常ный ответ", slow_call, max_attempts=3, total_timeout=10.0)
+    assert outcome.llm_calls == 1  # no retry: budget exhausted
+    assert outcome.error_category == CATEGORY_TIMEOUT
+    assert outcome.status == STATUS_FAILED

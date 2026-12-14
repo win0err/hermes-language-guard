@@ -31,10 +31,12 @@ One auxiliary model call through the stock `ctx.llm.complete_structured`
 
 1. Mixed words are collected (up to 25 per reply, each ≤ 200 chars — the
    rest is left alone) with a hard-capped context (±150 chars, total
-   context budget across fragments, payload ceiling 8000 chars —
-   word-boundary snapping cannot bypass the budget);
-2. the model receives fragments with ids, the scripts of their intact
-   letters and a reply-language hint, and returns
+   context budget across fragments, payload ceiling 8000 chars enforced
+   by dropping trailing fragments and, post-redaction, by refusing to
+   send — word-boundary snapping cannot bypass the budget);
+2. the model receives fragments with ids and the scripts of their intact
+   letters — the only language hints, deliberately local so the model
+   cannot drift into translating — and returns
    `{"replacements":[{"id":1,"replacement":"нормальный"}]}`;
 3. every replacement is validated: known unique id; a single plain word
    (letters/marks/digits/hyphen/apostrophe only — no markdown, URLs,
@@ -53,10 +55,15 @@ Redaction is fail-closed: if `redact_text` is unavailable or raises,
 nothing is sent to the model (the reply itself still ships unchanged).
 Retries (1–3) happen only for failed calls and unparseable JSON, and the
 whole repair — all attempts — is bounded by `repair_timeout_seconds`
-(each attempt receives the remaining budget). Failures are recorded as
-categories (`timeout`, `network`, `invalid_reply`, `provider_error`,
-`replacements_rejected`, `post_check_failed`, `redaction_unavailable`),
-never as raw provider exception text.
+(each attempt receives the remaining budget, and retries stop once the
+budget is spent). One honest caveat: each call carries its timeout to the
+host, which applies it to the request — but a provider that ignores the
+timeout can overrun a single call; the plugin cannot preempt that
+in-process without abandoning the call in a thread, which v1 deliberately
+does not do. Failures are recorded as categories (`timeout`, `network`,
+`invalid_reply`, `forbidden`, `provider_error`, `replacements_rejected`,
+`post_check_failed`, `redaction_unavailable`, `payload_too_large`), never
+as raw provider exception text — in metrics and in logs alike.
 
 ## Language coverage (false positives / false negatives)
 
@@ -67,11 +74,11 @@ positives.
 
 | Language family | False positives | Corruption caught? |
 |---|---|---|
-| Latin-script (Norwegian, Icelandic, German, French, Vietnamese, …) incl. `æøåþðđ` | none — extra letters are Script=Latin and only count as word "bread" | yes: `ordbok配置en` is flagged and repaired |
-| Cyrillic (Russian, Ukrainian, Bulgarian, Serbian, …) | none | yes — this is the primary target |
+| Latin-script (Norwegian, Icelandic, German, French, Vietnamese, …) incl. `æøåþðđ` | none structurally: a reply without Han has nothing to flag, and `æøåþðđ` are Script=Latin word "bread" | yes: `ordbok配置en` is flagged and repaired |
+| Cyrillic (Russian, Ukrainian, Bulgarian, Serbian, …) | none structurally (no Han — nothing to flag) | yes — this is the primary target |
 | Japanese (Kanji = Han script) + Latin | none for real Japanese: any run containing kana is skipped by design (`A型Bの分類` passes); the only flagged shape is a rare pure Latin-Kanji-Latin token without kana (`A型B`) — repair and validation keep it unchanged | partial |
 | Korean (Hangul + occasional Hanja) | none — Hangul is not Latin/Cyrillic, and Hanja stay at word edges | partial |
-| Devanagari/other Indic, Arabic, Greek, Hebrew, Thai, … | none — these scripts' letters do not count as sandwich "bread", and no Han means the fast path exits immediately | **no**: Han stuck inside e.g. a Hindi or Arabic word is not detected (deliberate v1 scope — the detector guards Latin/Cyrillic words only) |
+| Devanagari/other Indic, Arabic, Greek, Hebrew, Thai, … | none structurally: no Han in a normal reply, and these scripts' letters do not count as sandwich "bread" | **no**: Han stuck inside e.g. a Hindi or Arabic word is not detected (deliberate v1 scope — the detector guards Latin/Cyrillic words only) |
 
 So: Norwegian/Icelandic — safe both ways (their corruption is still
 repaired). Indic/Arabic — no false positives, but also no repair coverage;
@@ -153,7 +160,7 @@ unit tests on a fake hook; see "Verifying on a live install" below.
 ```
 language-guard metrics
   checked replies:        142
-  replies with anomalies: 6 (detected 8, protected 1)
+  replies with anomalies: 6 (actionable 5; detected 8, protected 1)
   repairs: full 4, partial 1, unchanged 1, failed 0
   anomalies: skipped 1, left unrepaired 2
   replacements: applied 6, rejected 1
@@ -166,8 +173,9 @@ language-guard metrics
 ```
 
 Anonymous: texts, fragments, session ids, users and raw exception text are
-never recorded — failures are stored as categories only. Counters are
-thread-safe, persisted in the plugin's `ctx.state` on every anomaly event
+never recorded — failures are stored as categories only. The detection
+timing covers every checked reply, clean or not. Counters are thread-safe,
+persisted in the plugin's `ctx.state` on every anomaly event
 and every 50 clean checks, and flushed on profile/gateway unload — clean
 replies never pay a disk write per turn, and counters survive restarts
 (a hard crash can still lose the last <50 clean checks). `by model` makes
