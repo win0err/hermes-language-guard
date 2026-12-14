@@ -66,6 +66,29 @@ repaired). Indic/Arabic — no false positives, but also no repair coverage;
 extending the "bread" letter set is a two-line change in `detector.py`
 (`_LETTER`) if those languages ever need guarding.
 
+## Repair latency and thinking
+
+The repair call is a mechanical word-fix, not a reasoning task, so the
+plugin registers its auxiliary slot with `reasoning_effort: "low"` by
+default. Two knobs cut it further (both verified against Hermes'
+aux-task config):
+
+```yaml
+auxiliary:
+  language_guard_repair:
+    reasoning_effort: none    # or minimal; empty = provider default.
+                              # Valid: none|minimal|low|medium|high|xhigh|max|ultra
+    # or pin a fast non-reasoning model outright:
+    provider: zai
+    model: glm-5.3-flash
+```
+
+The operator's `auxiliary.language_guard_repair` block overrides the
+plugin's defaults. The hard backstop is `repair_timeout_seconds` (default
+20): a model that thinks for too long is cut off and the original reply
+ships — in normal (non-hold) streaming mode the user has already seen the
+streamed text and only the rewrite is delayed.
+
 ## Managed configuration
 
 Hermes supports a managed scope: the `config.yaml` inside the managed
@@ -184,3 +207,32 @@ hermes plugins enable language-guard        # test profile
 # artificial repair check: ask it to reply with a word «нормаль正常ный»
 # strict mode: hold_stream: true → restart → the reply arrives whole
 ```
+
+### Live LLM check of the repair path
+
+Before deployment the repair prompt was exercised against a real LLM (5
+independent agent runs, one per reply sample; the payloads were built by
+the plugin's own `_build_payload`, and the answers were fed back through
+the real `repair_text` pipeline):
+
+| Sample | Outcome |
+|---|---|
+| simple Russian reply | full repair, `нормаль正常ный` → `нормальный` |
+| multi-word EN+RU reply | full repair, valid JSON for all 3 fragments |
+| informal tone («блин, ну наконец-то :)») | full repair, tone preserved |
+| ops reply with a code block | full repair; replacements context-aware, the code block byte-identical |
+| deliberately ambiguous word | repaired with a guess instead of an omission — readable result, minor meaning drift (documented trade-off) |
+
+5/5 answers were valid JSON and passed validation and the post-check.
+Two behaviors worth knowing: in artificially mixed-language sentences the
+replacement may follow the reply's dominant language, and on ambiguous
+fragments models prefer guessing over the "omit if unsure" instruction —
+the single-word constraint and the post-check keep the result safe either
+way.
+
+The harness for that check is `bench/subagent_repair_check.py` (expects
+reply files in `/tmp/opencode/reply_*.json`). Note: an agent given the
+ops sample with *tools* once wandered off to execute the podman snippet
+embedded in the payload's context — the production repair call goes through
+`ctx.llm` with no tools, so prompt injection from the repaired text has
+nothing to trigger.
