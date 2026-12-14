@@ -72,9 +72,12 @@ Central management of all profiles goes through the managed config (`/opt/data/m
 ## Development
 
 ```bash
-python3 -m pytest            # 195 tests
+python3 -m pytest            # 196 tests
 python3 bench/benchmark.py   # ~0.4 ms on a clean 10 KiB reply
 ruff check . && ruff format --check .
 ```
 
-Code: `detector.py` (detection + protected spans, pure Python), `repair.py` (replacement validation and application), `__init__.py` (Hermes integration). MIT.
+Code: `detector.py` (detection + protected spans, pure Python), `repair.py` (replacement validation and application), `__init__.py` (Hermes integration). MIT — see [LICENSE](LICENSE).
+
+---
+_Vibecoded by [Sergei Kolesnikov](https://github.com/win0err)_
