@@ -29,7 +29,7 @@ It does not strip characters and does not ban languages: `GLM模型`,
 ## Install
 
 ```bash
-hermes plugins install https://github.com/win0err/hermes-language-guard.git#language_guard --enable
+hermes plugins install win0err/hermes-language-guard#language_guard --enable
 ```
 
 The `#language_guard` fragment points the installer at the plugin directory
